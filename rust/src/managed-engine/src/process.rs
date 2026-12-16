@@ -204,7 +204,7 @@ impl ManagedEngineHandle {
             ?shutdown_timeout,
             "shutting down managed engine with SIGTERM"
         );
-        terminate(pid)?;
+        process_group::terminate(pid)?;
 
         // Wait for the process to exit on its own.
         if tokio::time::timeout(shutdown_timeout, self.wait_for_exit()).await.is_err() {
@@ -309,7 +309,7 @@ mod process_group {
     }
 
     /// Send SIGTERM to one process.
-    fn terminate(pid: u32) -> Result<()> {
+    pub fn terminate(pid: u32) -> Result<()> {
         signal(pid as i32, libc::SIGTERM)
     }
 
@@ -331,20 +331,23 @@ mod process_group {
             return Ok(());
         }
         Err(error).context("failed to signal managed engine")
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::path::Path;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     use expect_test::expect;
 
-    use super::{
-        MIN_SHUTDOWN_TIMEOUT, ManagedEngineConfig, ManagedEngineHandle, allocate_handshake_port,
-        redacted_for_log,
-    };
+    #[cfg(unix)]
+    use super::{MIN_SHUTDOWN_TIMEOUT, ManagedEngineHandle};
+    use super::{ManagedEngineConfig, allocate_handshake_port, redacted_for_log};
 
     #[test]
     fn command_snapshot() {
@@ -455,6 +458,7 @@ mod tests {
         assert_ne!(port, 0);
     }
 
+    #[cfg(unix)]
     async fn wait_for_file(path: &Path) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !path.exists() {
@@ -467,6 +471,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     async fn spawn_script(dir: &Path, script: &str) -> ManagedEngineHandle {
         let path = dir.join("child.sh");
         fs::write(&path, script).unwrap();
@@ -475,6 +480,7 @@ mod tests {
         ManagedEngineHandle::spawn_command(command).await.unwrap()
     }
 
+    #[cfg(unix)]
     fn process_alive(pid: i32) -> bool {
         if unsafe { libc::kill(pid, 0) } != 0 {
             return false;
@@ -486,6 +492,7 @@ mod tests {
         !matches!(stat.rsplit(") ").next(), Some(rest) if rest.starts_with('Z'))
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_signals_only_launcher_and_reaps_process_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -525,6 +532,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_kills_group_when_launcher_ignores_sigterm() {
         let dir = tempfile::tempdir().unwrap();

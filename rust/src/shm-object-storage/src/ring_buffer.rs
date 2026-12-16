@@ -5,16 +5,31 @@
 //!
 //! Rust port of `SingleWriterShmRingBuffer` (writer-only) from
 //! `vllm/distributed/device_communicators/shm_object_storage.py`.
+//!
+//! On Unix the segment is a POSIX `shm_open` object. On Windows it is a named,
+//! pagefile-backed file mapping, which is what Python's
+//! `shared_memory.SharedMemory` uses there, so Python readers attach by the
+//! same name on both platforms.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs::File;
 use std::sync::atomic::{AtomicI32, Ordering};
 
+#[cfg(unix)]
 use memmap2::MmapMut;
+#[cfg(unix)]
 use rustix::fs::Mode;
+#[cfg(unix)]
 use rustix::shm;
 
 use crate::error::{Error, Result, bail_shm_storage_create};
+
+/// The writable mapping of the whole segment.
+#[cfg(unix)]
+type ShmMap = MmapMut;
+#[cfg(windows)]
+type ShmMap = windows_shm::ShmMap;
 
 const ID_NBYTES: usize = 4;
 const SIZE_NBYTES: usize = 4;
@@ -52,9 +67,10 @@ pub struct NotEnoughSpace;
 pub struct SingleWriterShmRingBuffer {
     /// Unlinks the segment's name when the writer drops, unless
     /// [`Self::unlink_name`] already did.
+    #[cfg(unix)]
     unlink_guard: Option<ShmUnlinkGuard>,
     data_buffer_size: usize,
-    map: MmapMut,
+    map: ShmMap,
     /// monotonic_id -> start address.
     metadata: HashMap<u32, usize>,
     monotonic_id_end: u32,
@@ -64,47 +80,23 @@ pub struct SingleWriterShmRingBuffer {
 }
 
 impl SingleWriterShmRingBuffer {
-    /// Create a new POSIX shared memory segment named `name` (without the
-    /// leading slash), failing if the name is taken.
+    /// Create a new shared memory segment named `name` (without the leading
+    /// slash), failing if the name is taken.
     ///
     /// Like Python's `shared_memory.SharedMemory(name, create=True)`, this
-    /// uses `shm_open`, so Python readers attach by the same name.
+    /// uses `shm_open` on Unix and a named file mapping on Windows, so Python
+    /// readers attach by the same name.
     pub fn create(data_buffer_size: usize, name: &str) -> Result<Self> {
         if data_buffer_size == 0 {
             bail_shm_storage_create!(name = name, "buffer size must be positive");
         }
-        let shm_name = format!("/{name}");
-
-        // Fail without unlinking when the name is taken: the existing segment
-        // belongs to another writer.
-        let fd = match shm::open(
-            &shm_name,
-            shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
-            Mode::RUSR | Mode::WUSR,
-        ) {
-            Ok(fd) => fd,
-            Err(error) => {
-                bail_shm_storage_create!(name = name, "{}", std::io::Error::from(error))
-            }
-        };
-        // From here on, the segment is ours: unlink it on failure or drop.
-        let unlink_guard = ShmUnlinkGuard(shm_name);
-
-        let file = File::from(fd);
-        let map = match file
-            .set_len((data_buffer_size + DATA_OFFSET) as u64)
-            // SAFETY: other processes only modify the 4-byte reader counts of
-            // chunks whose handles were handed out. The writer reads those only
-            // atomically through raw pointers (see `reader_count`), never
-            // through slices, and every other byte is written only by this
-            // process.
-            .and_then(|()| unsafe { MmapMut::map_mut(&file) })
-        {
-            Ok(map) => map,
-            Err(error) => bail_shm_storage_create!(name = name, "{error}"),
-        };
+        #[cfg(unix)]
+        let (unlink_guard, map) = create_segment(data_buffer_size, name)?;
+        #[cfg(windows)]
+        let map = create_segment(data_buffer_size, name)?;
 
         let mut buffer = Self {
+            #[cfg(unix)]
             unlink_guard: Some(unlink_guard),
             data_buffer_size,
             map,
@@ -124,10 +116,70 @@ impl SingleWriterShmRingBuffer {
     /// Call once every reader has opened the segment. From then on a crash of
     /// any process cannot leak it: the kernel frees the memory when the last
     /// mapping goes away. No process can open the segment by name afterwards.
+    ///
+    /// On Windows this does nothing: a file mapping's name cannot be removed
+    /// while handles to it are open, and the kernel already frees the mapping
+    /// (and its name) once the last handle or view closes, including when a
+    /// process crashes, so nothing can leak.
     pub fn unlink_name(&mut self) {
+        #[cfg(unix)]
         self.unlink_guard.take();
     }
+}
 
+/// Create and map the POSIX shm segment: the secret region plus
+/// `data_buffer_size` bytes of chunks.
+#[cfg(unix)]
+fn create_segment(data_buffer_size: usize, name: &str) -> Result<(ShmUnlinkGuard, ShmMap)> {
+    let shm_name = format!("/{name}");
+
+    // Fail without unlinking when the name is taken: the existing segment
+    // belongs to another writer.
+    let fd = match shm::open(
+        &shm_name,
+        shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(fd) => fd,
+        Err(error) => {
+            bail_shm_storage_create!(name = name, "{}", std::io::Error::from(error))
+        }
+    };
+    // From here on, the segment is ours: unlink it on failure or drop.
+    let unlink_guard = ShmUnlinkGuard(shm_name);
+
+    let file = File::from(fd);
+    let map = match file
+        .set_len((data_buffer_size + DATA_OFFSET) as u64)
+        // SAFETY: other processes only modify the 4-byte reader counts of
+        // chunks whose handles were handed out. The writer reads those only
+        // atomically through raw pointers (see `reader_count`), never
+        // through slices, and every other byte is written only by this
+        // process.
+        .and_then(|()| unsafe { MmapMut::map_mut(&file) })
+    {
+        Ok(map) => map,
+        Err(error) => bail_shm_storage_create!(name = name, "{error}"),
+    };
+    Ok((unlink_guard, map))
+}
+
+/// Create and map the named file mapping: the secret region plus
+/// `data_buffer_size` bytes of chunks.
+#[cfg(windows)]
+fn create_segment(data_buffer_size: usize, name: &str) -> Result<ShmMap> {
+    let Some(len) = data_buffer_size.checked_add(DATA_OFFSET) else {
+        bail_shm_storage_create!(name = name, "buffer size overflows");
+    };
+    // Fails without touching the existing mapping when the name is taken: it
+    // belongs to another writer.
+    match windows_shm::ShmMap::create(name, len) {
+        Ok(map) => Ok(map),
+        Err(error) => bail_shm_storage_create!(name = name, "{error}"),
+    }
+}
+
+impl SingleWriterShmRingBuffer {
     /// Write the random handle-signing secret at the start of the segment.
     fn init_auth_secret(&mut self) {
         let secret: [u8; AUTH_SECRET_BYTES] = rand::random();
@@ -344,11 +396,166 @@ impl SingleWriterShmRingBuffer {
 
 /// Unlinks the POSIX shm object it names on drop. Existing mappings stay
 /// valid; the memory is released once the last process unmaps it.
+#[cfg(unix)]
 struct ShmUnlinkGuard(String);
 
+#[cfg(unix)]
 impl Drop for ShmUnlinkGuard {
     fn drop(&mut self) {
         let _ = shm::unlink(&self.0);
+    }
+}
+
+/// Named, pagefile-backed file mappings, as Python's
+/// `shared_memory.SharedMemory` creates them on Windows.
+#[cfg(windows)]
+mod windows_shm {
+    use std::ffi::c_void;
+    use std::io;
+    use std::ops::{Deref, DerefMut};
+    use std::ptr;
+
+    type Handle = *mut c_void;
+
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const PAGE_READWRITE: u32 = 0x04;
+    const FILE_MAP_WRITE: u32 = 0x0002;
+    pub(super) const FILE_MAP_READ: u32 = 0x0004;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+
+    // Declared here rather than through `windows-sys` so the crate needs no
+    // Windows-only dependency. These signatures are stable Win32 ABI.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileMappingW(
+            file: Handle,
+            attributes: *const c_void,
+            protect: u32,
+            maximum_size_high: u32,
+            maximum_size_low: u32,
+            name: *const u16,
+        ) -> Handle;
+        #[cfg(test)]
+        pub(super) fn OpenFileMappingW(
+            desired_access: u32,
+            inherit_handle: i32,
+            name: *const u16,
+        ) -> Handle;
+        fn MapViewOfFile(
+            mapping: Handle,
+            desired_access: u32,
+            offset_high: u32,
+            offset_low: u32,
+            bytes_to_map: usize,
+        ) -> *mut c_void;
+        fn UnmapViewOfFile(base_address: *const c_void) -> i32;
+        pub(super) fn CloseHandle(handle: Handle) -> i32;
+        fn SetLastError(code: u32);
+    }
+
+    /// Encode `name` as a NUL-terminated UTF-16 kernel object name.
+    pub(super) fn wide_name(name: &str) -> io::Result<Vec<u16>> {
+        if name.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared memory name contains a NUL byte",
+            ));
+        }
+        Ok(name.encode_utf16().chain(std::iter::once(0)).collect())
+    }
+
+    /// A read-write view of a named file mapping. Dropping it unmaps the view
+    /// and closes the handle; the kernel frees the mapping and its name once
+    /// no process holds a handle or view.
+    pub struct ShmMap {
+        handle: Handle,
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    // SAFETY: the view is plain memory owned by this value, like
+    // `memmap2::MmapMut`, which is `Send` and `Sync`.
+    unsafe impl Send for ShmMap {}
+    unsafe impl Sync for ShmMap {}
+
+    impl ShmMap {
+        /// Create a new zero-filled mapping of `len` bytes named `name`,
+        /// failing with `ErrorKind::AlreadyExists` if the name is taken.
+        ///
+        /// Uses the name as is, like Python, so it lives in the session's
+        /// `Local\` namespace.
+        pub fn create(name: &str, len: usize) -> io::Result<Self> {
+            let wide = wide_name(name)?;
+            let size = len as u64;
+            // SAFETY: plain Win32 calls with a NUL-terminated name. A new
+            // mapping does not reliably clear the thread's last error, so
+            // clear it first to detect ERROR_ALREADY_EXISTS.
+            let handle = unsafe {
+                SetLastError(0);
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    ptr::null(),
+                    PAGE_READWRITE,
+                    (size >> 32) as u32,
+                    size as u32,
+                    wide.as_ptr(),
+                )
+            };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
+                // The handle refers to another writer's mapping: leave it be.
+                // SAFETY: `handle` is a valid handle that we own.
+                unsafe { CloseHandle(handle) };
+                return Err(error);
+            }
+
+            // SAFETY: `handle` is a valid mapping of at least `len` bytes.
+            // Other processes only modify the 4-byte reader counts of chunks
+            // whose handles were handed out; see the SAFETY note on the Unix
+            // `create_segment`.
+            let ptr = unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, len) };
+            if ptr.is_null() {
+                let error = io::Error::last_os_error();
+                // SAFETY: `handle` is a valid handle that we own.
+                unsafe { CloseHandle(handle) };
+                return Err(error);
+            }
+            Ok(Self {
+                handle,
+                ptr: ptr.cast(),
+                len,
+            })
+        }
+    }
+
+    impl Deref for ShmMap {
+        type Target = [u8];
+
+        fn deref(&self) -> &[u8] {
+            // SAFETY: the view is `len` mapped bytes, alive until drop.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl DerefMut for ShmMap {
+        fn deref_mut(&mut self) -> &mut [u8] {
+            // SAFETY: the view is `len` mapped, writable bytes, alive until
+            // drop, and `&mut self` makes this the only slice of it.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for ShmMap {
+        fn drop(&mut self) {
+            // SAFETY: both were created in `create` and are released once.
+            unsafe {
+                UnmapViewOfFile(self.ptr.cast());
+                CloseHandle(self.handle);
+            }
+        }
     }
 }
 
@@ -369,6 +576,7 @@ mod tests {
         SingleWriterShmRingBuffer::create(size, &unique_name()).expect("create ring buffer")
     }
 
+    #[cfg(unix)]
     #[test]
     fn create_fails_when_name_exists_and_keeps_the_existing_segment() {
         let name = unique_name();
@@ -385,6 +593,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn create_failure_after_open_unlinks_the_new_segment() {
         let name = unique_name();
@@ -395,6 +604,7 @@ mod tests {
         assert!(!std::path::Path::new(&format!("/dev/shm/{name}")).exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn drop_unlinks_the_segment() {
         let name = unique_name();
@@ -405,10 +615,12 @@ mod tests {
         assert!(!std::path::Path::new(&path).exists());
     }
 
+    #[cfg(unix)]
     fn shm_name_exists(name: &str) -> bool {
         shm::open(format!("/{name}"), shm::OFlags::RDONLY, Mode::empty()).is_ok()
     }
 
+    #[cfg(unix)]
     #[test]
     fn unlink_name_removes_the_name_and_keeps_the_mapping() {
         let name = unique_name();
@@ -421,6 +633,75 @@ mod tests {
         assert_eq!(buffer.chunk_header(address).0, id);
 
         buffer.unlink_name();
+        drop(buffer);
+        assert!(!shm_name_exists(&name));
+    }
+
+    #[cfg(windows)]
+    fn shm_name_exists(name: &str) -> bool {
+        let wide = windows_shm::wide_name(name).unwrap();
+        // SAFETY: plain Win32 calls with a NUL-terminated name.
+        unsafe {
+            let handle =
+                windows_shm::OpenFileMappingW(windows_shm::FILE_MAP_READ, 0, wide.as_ptr());
+            if handle.is_null() {
+                return false;
+            }
+            windows_shm::CloseHandle(handle);
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_fails_when_name_exists_and_keeps_the_existing_segment() {
+        let name = unique_name();
+        let _buffer = SingleWriterShmRingBuffer::create(1024, &name).unwrap();
+        let result = SingleWriterShmRingBuffer::create(1024, &name);
+        let error = match result {
+            Ok(_) => panic!("creating an existing segment must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert!(
+            shm_name_exists(&name),
+            "a failed create must not close the existing segment"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_failure_leaves_no_segment() {
+        let name = unique_name();
+        // The pagefile cannot back a mapping this large.
+        let result = SingleWriterShmRingBuffer::create(usize::MAX / 2, &name);
+        assert!(result.is_err());
+        assert!(!shm_name_exists(&name));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drop_releases_the_segment() {
+        let name = unique_name();
+        let buffer = SingleWriterShmRingBuffer::create(1024, &name).unwrap();
+        assert!(shm_name_exists(&name));
+        drop(buffer);
+        assert!(!shm_name_exists(&name));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unlink_name_keeps_the_mapping_and_drop_releases_the_name() {
+        let name = unique_name();
+        let mut buffer = SingleWriterShmRingBuffer::create(1024, &name).unwrap();
+
+        // Windows cannot remove the name of an open mapping, so it stays
+        // until the last handle closes.
+        buffer.unlink_name();
+        assert!(shm_name_exists(&name));
+        let (address, id) = buffer.allocate_buf(16).unwrap();
+        assert_eq!(buffer.chunk_header(address).0, id);
+
         drop(buffer);
         assert!(!shm_name_exists(&name));
     }

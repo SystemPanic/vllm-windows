@@ -1,4 +1,4 @@
 winloop
-triton-windows==3.8.0.post29
+triton-windows==3.9.0.post30
 xformers==0.0.35
 portalocker

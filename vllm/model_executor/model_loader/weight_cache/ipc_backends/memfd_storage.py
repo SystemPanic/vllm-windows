@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 import ctypes
-import fcntl
 import mmap
 import os
+if os.name != "nt":
+    import fcntl
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -72,9 +73,12 @@ def collect_shared_host_entries(
             index = manifest["tensors"][name]["storage"]
             if index in entries:
                 continue
-            shared_fd = SharedFileDescriptor(
-                fcntl.fcntl(backing.fileno(), fcntl.F_DUPFD_CLOEXEC, 0)
-            )
+            if os.name == "nt":
+                shared_fd = SharedFileDescriptor(os.dup(backing.fileno()))
+            else:
+                shared_fd = SharedFileDescriptor(
+                    fcntl.fcntl(backing.fileno(), fcntl.F_DUPFD_CLOEXEC, 0)
+                )
             entries[index] = MemfdStorageEntry(shared_fd, storages[index].nbytes())
     except BaseException:
         for entry in entries.values():

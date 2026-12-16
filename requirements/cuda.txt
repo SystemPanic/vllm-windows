@@ -5,30 +5,29 @@ numba >= 0.68.0 # Required for N-gram speculative decoding
 
 # Dependencies for NVIDIA GPUs
 torch==2.14.0; sys_platform != "win32"
-torchaudio==2.11.0; sys_platform != "win32"
+torchaudio==2.11.1; sys_platform != "win32"
 torch==2.14.1+cu132; sys_platform == "win32" and platform_machine != 'ARM64'
 torchaudio==2.11.1+cu132; sys_platform == "win32" and platform_machine != 'ARM64'
 torch==2.14.0+cu134; sys_platform == "win32" and platform_machine == 'ARM64'
-torchaudio==2.11.0+cu134; sys_platform == "win32" and platform_machine == 'ARM64'
+torchaudio==2.11.1+cu134; sys_platform == "win32" and platform_machine == 'ARM64'
 # These must be updated alongside torch
-torchvision==0.29.0; sys_platform != "win32" # Required for phi3v processor. See https://github.com/pytorch/vision?tab=readme-ov-file#installation for corresponding version
-torchvision==0.29.1+cu132; sys_platform == "win32" and platform_machine != 'ARM64'
-torchvision==0.29.0+cu134; sys_platform == "win32" and platform_machine == 'ARM64'
-torchcodec>=0.14; sys_platform != "win32" or platform_machine != 'ARM64'
+torchvision==0.29.2; sys_platform != "win32" # Required for phi3v processor. See https://github.com/pytorch/vision?tab=readme-ov-file#installation for corresponding version
+torchvision==0.29.2+cu132; sys_platform == "win32" and platform_machine != 'ARM64'
+torchvision==0.29.2+cu134; sys_platform == "win32" and platform_machine == 'ARM64'
+torchcodec>=0.16; sys_platform != "win32" or platform_machine != 'ARM64'
 torchcodec; sys_platform == "win32" and platform_machine == 'ARM64'
-PyNvVideoCodec==2.0.4; sys_platform != "win32" or platform_machine != 'ARM64'
-PyNvVideoCodec>=2.2.3; sys_platform != "win32" or platform_machine == 'ARM64'
+PyNvVideoCodec>=2.2.4
 # FlashInfer should be updated together with the Dockerfile
 # flashinfer-cubin is not on PyPI since 0.6.14; setup.py excludes it from
 # install_requires so the published wheel does not carry an unresolvable pin
 --extra-index-url https://flashinfer.ai/whl/
-flashinfer-python==0.7.3; sys_platform != "win32"
-flashinfer-python @ https://github.com/SystemPanic/flashinfer-windows/releases/download/v0.7.3/flashinfer_python-0.7.3-py3-none-any.whl ; sys_platform == "win32"
-flashinfer_jit_cache_sm120f @ https://github.com/SystemPanic/flashinfer-windows/releases/download/v0.7.3/flashinfer_jit_cache_sm120f-0.7.3-cp39-abi3-win_amd64.whl ; sys_platform == "win32" and platform_machine != 'ARM64'
-flashinfer_jit-cache_sm121f @ https://github.com/SystemPanic/flashinfer-windows/releases/download/v0.7.3/flashinfer_jit_cache_sm121f-0.7.3-cp39-abi3-win_arm64.whl ; sys_platform == "win32" and platform_machine == 'ARM64'
-flashinfer_jit_cache @ https://github.com/SystemPanic/flashinfer-windows/releases/download/v0.7.3/flashinfer_jit_cache-0.7.3-cp39-abi3-win_amd64.whl ; sys_platform == "win32" and platform_machine != 'ARM64'
-flashinfer_jit_cache @ https://github.com/SystemPanic/flashinfer-windows/releases/download/v0.7.3/flashinfer_jit_cache-0.7.3-cp39-abi3-win_arm64.whl ; sys_platform == "win32" and platform_machine == 'ARM64'
-flashinfer-cubin==0.7.3; sys_platform != "win32"
+flashinfer-python==0.7.6.post1; sys_platform != "win32"
+flashinfer-python @ https://github.com/SystemPanic/flashinfer-windows/releases/download/v0.7.7/flashinfer_python-0.7.7-py3-none-any.whl ; sys_platform == "win32"
+flashinfer_jit_cache_sm120f @ https://github.com/SystemPanic/flashinfer-windows/releases/download/v0.7.7/flashinfer_jit_cache_sm120f-0.7.7-cp39-abi3-win_amd64.whl ; sys_platform == "win32" and platform_machine != 'ARM64'
+flashinfer_jit-cache_sm121f @ https://github.com/SystemPanic/flashinfer-windows/releases/download/v0.7.7/flashinfer_jit_cache_sm121f-0.7.7-cp39-abi3-win_arm64.whl ; sys_platform == "win32" and platform_machine == 'ARM64'
+flashinfer_jit_cache @ https://github.com/SystemPanic/flashinfer-windows/releases/download/v0.7.7/flashinfer_jit_cache-0.7.7-cp39-abi3-win_amd64.whl ; sys_platform == "win32" and platform_machine != 'ARM64'
+flashinfer_jit_cache @ https://github.com/SystemPanic/flashinfer-windows/releases/download/v0.7.7/flashinfer_jit_cache-0.7.7-cp39-abi3-win_arm64.whl ; sys_platform == "win32" and platform_machine == 'ARM64'
+flashinfer-cubin==0.7.6.post1; sys_platform != "win32"
 apache-tvm-ffi==0.1.11; sys_platform != "win32"
 apache-tvm-ffi>=0.1.13; sys_platform == "win32" # apache-tvm-ffi>=0.1.13 fixes xgrammar > 0.25 xgrammar_bindings.dll load error
 tilelang==0.1.12; sys_platform != "win32" # excluded on windows to avoid conflicting dependencies as apache-tvm-ffi>=0.1.13 is required and tilelang requires <0.1.13
@@ -42,7 +41,7 @@ fastsafetensors >= 0.3.3
 instanttensor >= 0.2.2; sys_platform != "win32"
 
 # QuACK and Cutlass DSL for FA4 (cute-DSL implementation)
-nvidia-cutlass-dsl[cu13]==4.9.0.dev1
+nvidia-cutlass-dsl[cu13]==4.9.0
 quack-kernels==0.6.5; sys_platform != "win32"  # Required by MSA
 quack-kernels @ git+https://github.com/SystemPanic/quack-windows.git@v0.6.5 ; sys_platform == "win32"
 

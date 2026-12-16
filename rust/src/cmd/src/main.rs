@@ -123,12 +123,14 @@ fn shutdown_signal() -> CancellationToken {
 ///
 /// Not the hard limit: the managed engine and its workers inherit it, and
 /// Python runs them at this value unless the inherited soft limit is higher.
+#[cfg(unix)]
 const TARGET_NOFILE_SOFT_LIMIT: u64 = 65535;
 
 /// Raise the open-file soft limit (`RLIMIT_NOFILE`) to
 /// [`TARGET_NOFILE_SOFT_LIMIT`], within the hard limit, so high-concurrency
 /// serving does not hit `EMFILE` under a 1024 default. A higher soft limit is
 /// kept.
+#[cfg(unix)]
 fn raise_nofile_limit() {
     let prev_soft = match rlimit::Resource::NOFILE.get() {
         Ok((soft, _hard)) => soft,
@@ -151,6 +153,12 @@ fn raise_nofile_limit() {
         }
     }
 }
+
+/// Windows has no `RLIMIT_NOFILE`: sockets and files are kernel handles with no
+/// per-process soft limit to raise (`rlimit::Resource` is Unix-only), so there
+/// is nothing to do.
+#[cfg(windows)]
+fn raise_nofile_limit() {}
 
 fn main() -> ExitCode {
     let process_label =
