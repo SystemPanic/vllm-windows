@@ -8,6 +8,7 @@ Unified Virtual Addressing on any CUDA-alike platform.
 """
 
 import mmap
+import sys
 import threading
 import weakref
 from abc import ABC, abstractmethod
@@ -61,6 +62,7 @@ from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.host_memory import anonymous_private_mmap
 from vllm.utils.platform_utils import is_uva_available
 
 from .ple import PLEVocabParallelEmbedding
@@ -726,9 +728,9 @@ def _registered_host_table(
         return None
     try:
         cudart = CudaRTLibrary()
-        mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-        # A fork must not copy-on-write the pinned pages into the child.
-        mapping.madvise(mmap.MADV_DONTFORK)
+        # Exact size (torch's pinned allocator rounds up to a power of two),
+        # kept out of fork() children; see anonymous_private_mmap for Windows.
+        mapping = anonymous_private_mmap(num_bytes)
     except (AssertionError, AttributeError, OSError) as exc:
         logger.warning_once("PLE table mapping failed (%s); using pin_memory.", exc)
         return None
@@ -813,13 +815,25 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         table = _registered_host_table(num_embeddings, embedding_dim, dtype)
         if table is not None:
             return table
-        return torch.empty(
-            num_embeddings,
-            embedding_dim,
-            dtype=dtype,
-            device="cpu",
-            pin_memory=True,
-        )
+        try:
+            return torch.empty(
+                num_embeddings,
+                embedding_dim,
+                dtype=dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+        except RuntimeError as exc:
+            if sys.platform != "win32":
+                raise
+            num_gib = num_embeddings * embedding_dim * dtype.itemsize / 2**30
+            raise RuntimeError(
+                f"Cannot pin the {num_gib:.2f} GiB PLE table in host memory on "
+                "Windows. Free RAM or enlarge the page file, or keep the table "
+                "in the checkpoint with --engram-config "
+                '\'{"disk_offload": true}\' (or on the GPU with '
+                '\'{"cpu_offload": false}\' if VRAM allows).'
+            ) from exc
 
     def _lookup(
         self,

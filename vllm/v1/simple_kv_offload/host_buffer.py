@@ -8,7 +8,7 @@ import os
 import torch
 
 from vllm.logger import init_logger
-from vllm.utils.host_memory import exclude_from_core_dump
+from vllm.utils.host_memory import anonymous_private_mmap, exclude_from_core_dump
 from vllm.utils.math_utils import round_up
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     _get_populate_write_fn,
@@ -44,20 +44,28 @@ def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Te
     page_size = hugepage_size or mmap.PAGESIZE
     nbytes = round_up(max(nbytes, 1), page_size)
     kind = f"{page_size >> 20} MiB HugeTLB" if hugepage_size else "ordinary"
-    flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
-    if hugepage_size:
-        flags |= _MAP_HUGETLB | (hugepage_size.bit_length() - 1) << _MAP_HUGE_SHIFT
     try:
-        buf = mmap.mmap(-1, nbytes, flags=flags)
+        if hugepage_size:
+            if os.name == "nt":
+                raise OSError("HugeTLB pages are not supported on Windows")
+            flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+            flags |= _MAP_HUGETLB | (hugepage_size.bit_length() - 1) << _MAP_HUGE_SHIFT
+            buf = mmap.mmap(-1, nbytes, flags=flags)
+            # Keep pinned pages out of fork() children.
+            buf.madvise(mmap.MADV_DONTFORK)
+        else:
+            buf = anonymous_private_mmap(nbytes)
     except OSError as e:
         raise RuntimeError(
             f"Cannot map {nbytes / 2**30:.2f} GiB of {kind} pages: {e}. "
             "Reserve the pages on the host and request them for the container."
         ) from e
-    # Keep pinned pages out of fork() children.
-    buf.madvise(mmap.MADV_DONTFORK)
     exclude_from_core_dump(buf)
-    if not hugepage_size and os.environ.get("THP_MEM_ALLOC_ENABLE") == "1":
+    if (
+        not hugepage_size
+        and os.environ.get("THP_MEM_ALLOC_ENABLE") == "1"
+        and hasattr(mmap, "MADV_HUGEPAGE")
+    ):
         try:
             buf.madvise(mmap.MADV_HUGEPAGE)
         except OSError as e:

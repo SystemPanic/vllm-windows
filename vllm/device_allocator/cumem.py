@@ -12,6 +12,7 @@ import atexit
 import ctypes
 import gc
 import mmap
+import os
 from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from typing import Any
@@ -150,9 +151,12 @@ class CuMemAllocator:
                 "fall back to pageable memory.",
                 error,
             )
-        return torch.frombuffer(
-            mmap.mmap(-1, size_in_bytes, flags=mmap.MAP_PRIVATE), dtype=torch.uint8
-        )
+        if os.name == "nt":
+            # Windows mmap has no flags argument; an unnamed section is private.
+            backup = mmap.mmap(-1, size_in_bytes, access=mmap.ACCESS_WRITE)
+        else:
+            backup = mmap.mmap(-1, size_in_bytes, flags=mmap.MAP_PRIVATE)
+        return torch.frombuffer(backup, dtype=torch.uint8)
 
     @staticmethod
     def _release_cpu_backup(backup: torch.Tensor) -> None:

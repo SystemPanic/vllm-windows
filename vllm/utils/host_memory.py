@@ -6,6 +6,7 @@ import ctypes
 import functools
 import math
 import mmap
+import sys
 from typing import TYPE_CHECKING
 
 import torch
@@ -18,6 +19,27 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 HOST_REGISTER_CHUNK_BYTES = 256 << 30
+
+
+def anonymous_private_mmap(num_bytes: int) -> mmap.mmap:
+    """Zero-filled, page-aligned anonymous mapping private to this process.
+
+    POSIX: ``MAP_PRIVATE | MAP_ANONYMOUS``, with ``MADV_DONTFORK`` where
+    available so pinned pages are never copied into fork() children.
+
+    Windows has neither flag. ``mmap(-1, n)`` there creates an unnamed,
+    pagefile-backed section that no other process can open (no name, and no
+    fork), which is the same thing. It is charged to the commit limit
+    (RAM + page file), so a too-large request raises ``OSError`` here rather
+    than failing later.
+    """
+    if sys.platform == "win32":
+        return mmap.mmap(-1, num_bytes, access=mmap.ACCESS_WRITE)
+    mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    madv_dontfork = getattr(mmap, "MADV_DONTFORK", None)
+    if madv_dontfork is not None:
+        mapping.madvise(madv_dontfork)
+    return mapping
 
 
 def exclude_from_core_dump(mmap_obj: mmap.mmap) -> None:
