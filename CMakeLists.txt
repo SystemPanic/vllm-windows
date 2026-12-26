@@ -20,6 +20,16 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_HIP_STANDARD 20)
 set(CMAKE_HIP_STANDARD_REQUIRED ON)
 
+if(WIN32)
+  if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^ARM64"
+     OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+    set(VLLM_WIN_CUDA_LIB_ARCH "arm64")
+  else()
+    set(VLLM_WIN_CUDA_LIB_ARCH "x64")
+  endif()
+  message(STATUS "Windows CUDA library arch: ${VLLM_WIN_CUDA_LIB_ARCH}")
+endif()
+
 # PyTorch headers require C++20; GCC < 11.3 has incomplete C++20 support.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "11.3")
   message(FATAL_ERROR
@@ -300,9 +310,9 @@ endif()
 # Set CUDA include flags for CXX compiler.
 #
 if(VLLM_GPU_LANG STREQUAL "CUDA")
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} \"-I${CUDA_TOOLKIT_ROOT_DIR}/include\"")
   if(CUDA_VERSION VERSION_GREATER_EQUAL 13.0)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include/cccl")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} \"-I${CUDA_TOOLKIT_ROOT_DIR}/include/cccl\"")
   endif()
 endif()
 
@@ -603,6 +613,31 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
     # Set CUTLASS_REVISION. Used for FetchContent. Also fixes some bogus messages when building.
     set(CUTLASS_REVISION "v4.7.1")
+    if (WIN32)
+      set(CUTLASS_ENABLE_CUBLAS ON CACHE BOOL "cuBLAS enabled for Cutlass")
+      set(CUBLAS_ENABLED ON CACHE BOOL "cuBLAS enabled")
+      list(APPEND VLLM_GPU_FLAGS "--disable-warnings")
+      list(APPEND VLLM_GPU_FLAGS "-O2")
+      list(APPEND VLLM_GPU_FLAGS "-FS")
+      list(APPEND VLLM_GPU_FLAGS "-Xptxas=-O2")
+      list(APPEND VLLM_GPU_FLAGS "-Xcompiler=/O2")
+      list(APPEND VLLM_GPU_FLAGS "-Xcompiler=/FS")
+      list(APPEND VLLM_GPU_FLAGS "-Xcompiler=/Z7")
+      list(APPEND VLLM_GPU_FLAGS "-Xcompiler=/Zc:__cplusplus")
+      list(APPEND VLLM_GPU_FLAGS "-Xcompiler=/Zc:preprocessor")
+      list(APPEND VLLM_GPU_FLAGS "-Xcompiler=/DWIN32_LEAN_AND_MEAN")
+      list(APPEND VLLM_GPU_FLAGS "-Xcompiler=/DUSE_CUDA")
+      string(REPLACE "/Zi" "/Z7" VLLM_GPU_FLAGS "${VLLM_GPU_FLAGS}")
+      string(REPLACE "/Zi" "/Z7" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+      string(REPLACE "/Zi" "/Z7" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
+      string(REPLACE "/Zi" "/Z7" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+      string(REPLACE "/Zi" "/Z7" CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
+      string(REPLACE "/Zi" "/Z7" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+      string(REPLACE "/Zi" "/Z7" CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
+      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Zc:__cplusplus /Zc:preprocessor /DWIN32_LEAN_AND_MEAN")
+      set(CMAKE_CUDA_FLAGS_DEBUG "")
+      include_directories("${CMAKE_CURRENT_SOURCE_DIR}/csrc")
+    endif()
 
     # Use the specified CUTLASS source directory for compilation if VLLM_CUTLASS_SRC_DIR is provided
     if (DEFINED ENV{VLLM_CUTLASS_SRC_DIR})
@@ -630,6 +665,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       )
     endif()
     FetchContent_MakeAvailable(cutlass)
+
+    if (WIN32)
+      find_package(PythonInterp)
+      find_package(Python)
+      execute_process(COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/fix_cutlass_msvc.py ${FETCHCONTENT_BASE_DIR}/cutlass-src)
+    endif()
 
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/quantization/w8a8/cutlass/scaled_mm_entry.cu"
@@ -1094,16 +1135,30 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
   message(STATUS "Enabling C_stable extension.")
   list(REMOVE_DUPLICATES VLLM_STABLE_EXT_SRC)
-  define_extension_target(
-    _C_stable_libtorch
-    DESTINATION vllm
-    LANGUAGE ${VLLM_GPU_LANG}
-    SOURCES ${VLLM_STABLE_EXT_SRC}
-    COMPILE_FLAGS ${VLLM_GPU_FLAGS}
-    ARCHITECTURES ${VLLM_GPU_ARCHES}
-    INCLUDE_DIRECTORIES ${CUTLASS_INCLUDE_DIR} ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
-    USE_SABI 3
-    WITH_SOABI)
+  if (DEFINED _CUBLAS_LIBRARY)
+    define_extension_target(
+      _C_stable_libtorch
+      DESTINATION vllm
+      LANGUAGE ${VLLM_GPU_LANG}
+      SOURCES ${VLLM_STABLE_EXT_SRC}
+      COMPILE_FLAGS ${VLLM_GPU_FLAGS}
+      ARCHITECTURES ${VLLM_GPU_ARCHES}
+      INCLUDE_DIRECTORIES ${CUTLASS_INCLUDE_DIR} ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
+      LIBRARIES ${_CUBLAS_LIBRARY}
+      USE_SABI 3
+      WITH_SOABI)
+  else()
+    define_extension_target(
+      _C_stable_libtorch
+      DESTINATION vllm
+      LANGUAGE ${VLLM_GPU_LANG}
+      SOURCES ${VLLM_STABLE_EXT_SRC}
+      COMPILE_FLAGS ${VLLM_GPU_FLAGS}
+      ARCHITECTURES ${VLLM_GPU_ARCHES}
+      INCLUDE_DIRECTORIES ${CUTLASS_INCLUDE_DIR} ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
+      USE_SABI 3
+      WITH_SOABI)
+  endif()
 
   # Set TORCH_TARGET_VERSION for stable ABI compatibility.
   # This ensures we only use C-shim APIs available in PyTorch 2.11.
@@ -1333,6 +1388,9 @@ elseif(VLLM_GPU_LANG STREQUAL "HIP")
     # extern declarations in the header).
     target_compile_definitions(_moe_C_stable_libtorch PRIVATE
       ${TOPK_WAVE_ONLY_DEFINE})
+  endif()
+  if(WIN32)
+    target_link_libraries(_moe_C_stable_libtorch PRIVATE ${CUDA_TOOLKIT_ROOT_DIR}/lib/${VLLM_WIN_CUDA_LIB_ARCH}/cublas.lib)
   endif()
 endif()
 

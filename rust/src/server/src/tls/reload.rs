@@ -276,6 +276,7 @@ mod tests {
     }
 
     /// Atomically re-point the symlink `link` at `target`, as Kubernetes does.
+    #[cfg(unix)]
     fn swap_symlink(link: &std::path::Path, target: &str) {
         let staged = link.with_file_name("staged-link");
         std::os::unix::fs::symlink(target, &staged).expect("stage link");
@@ -373,6 +374,7 @@ mod tests {
         shutdown.cancel();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn watcher_reloads_across_atomic_symlink_swap() {
         let certs = TestCerts::generate();
@@ -413,6 +415,7 @@ mod tests {
         shutdown.cancel();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn watcher_follows_a_swapped_symlinked_directory() {
         let certs = TestCerts::generate();

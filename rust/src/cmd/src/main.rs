@@ -62,7 +62,11 @@ enum ShutdownReason {
     EngineExited(ExitStatus),
 }
 
-/// Cancellation token tripped by Ctrl-C or SIGTERM.
+/// Cancellation token tripped by Ctrl-C or the platform terminate signal.
+///
+/// Handlers are installed before the task is spawned so that a signal sent
+/// right after startup is never missed.
+#[cfg(unix)]
 fn shutdown_signal() -> CancellationToken {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -83,16 +87,49 @@ fn shutdown_signal() -> CancellationToken {
     token
 }
 
+/// Cancellation token tripped by Ctrl-C or the platform terminate signal.
+///
+/// Windows has no SIGTERM delivery between processes; the equivalents are
+/// Ctrl-Break (what `GenerateConsoleCtrlEvent` sends to a process group, as
+/// `vllm-managed-engine` does for its child) and the console window being
+/// closed. Note that a parent calling `TerminateProcess` (Python's
+/// `Popen.terminate()` on Windows) kills the process outright and is never
+/// observable here.
+#[cfg(windows)]
+fn shutdown_signal() -> CancellationToken {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+
+    let token = CancellationToken::new();
+    let shutdown = token.clone();
+    let mut sigint = ctrl_c().expect("failed to install Ctrl-C handler");
+    let mut ctrl_break = ctrl_break().expect("failed to install Ctrl-Break handler");
+    let mut ctrl_close = ctrl_close().expect("failed to install console-close handler");
+
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = sigint.recv() => info!("received shutdown signal (Ctrl-C), shutting down..."),
+            _ = ctrl_break.recv() => info!("received shutdown signal (Ctrl-Break), shutting down..."),
+            _ = ctrl_close.recv() => info!("received shutdown signal (console close), shutting down..."),
+        }
+
+        shutdown.cancel();
+    });
+
+    token
+}
+
 /// Open-file soft limit the API server raises to, as Python's `set_ulimit`.
 ///
 /// Not the hard limit: the managed engine and its workers inherit it, and
 /// Python runs them at this value unless the inherited soft limit is higher.
+#[cfg(unix)]
 const TARGET_NOFILE_SOFT_LIMIT: u64 = 65535;
 
 /// Raise the open-file soft limit (`RLIMIT_NOFILE`) to
 /// [`TARGET_NOFILE_SOFT_LIMIT`], within the hard limit, so high-concurrency
 /// serving does not hit `EMFILE` under a 1024 default. A higher soft limit is
 /// kept.
+#[cfg(unix)]
 fn raise_nofile_limit() {
     let prev_soft = match rlimit::Resource::NOFILE.get() {
         Ok((soft, _hard)) => soft,
@@ -115,6 +152,12 @@ fn raise_nofile_limit() {
         }
     }
 }
+
+/// Windows has no `RLIMIT_NOFILE`: sockets and files are kernel handles with no
+/// per-process soft limit to raise (`rlimit::Resource` is Unix-only), so there
+/// is nothing to do.
+#[cfg(windows)]
+fn raise_nofile_limit() {}
 
 fn main() -> ExitCode {
     let process_label =
@@ -345,6 +388,7 @@ mod tests {
 
     const SIGNAL_CHILD_ENV: &str = "VLLM_TEST_SHUTDOWN_SIGNAL_CHILD";
 
+    #[cfg(unix)]
     #[test]
     fn shutdown_signal_installs_handlers_before_returning() {
         if let Some(signum) = env::var_os(SIGNAL_CHILD_ENV) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+#[cfg(unix)]
 use std::io;
 use std::net::TcpListener;
 use std::process::{Command as StdCommand, ExitStatus, Stdio};
@@ -222,7 +223,7 @@ impl ManagedEngineHandle {
             let Some(pid) = child.group else {
                 return Ok(());
             };
-            terminate(pid)?;
+            process_group::terminate(pid)?;
             pid
         };
 
@@ -251,28 +252,79 @@ impl ManagedEngineHandle {
     }
 }
 
-/// Send SIGTERM to one process.
-fn terminate(pid: u32) -> Result<()> {
-    signal(pid as i32, libc::SIGTERM)
-}
+/// Windows process-group helpers.
+///
+/// Windows has no `setpgid`/`kill(-pgid, sig)`. The equivalent is:
+/// - start the child with `CREATE_NEW_PROCESS_GROUP`, so it and every process it spawns share a
+///   console process group whose id is the child's pid;
+/// - "SIGTERM": `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid)`, delivered to every process in
+///   that group (Python sees it as `SIGBREAK`);
+/// - "SIGKILL": `taskkill /PID <pid> /T /F`, which force-kills the whole process tree.
+///
+/// Unlike a Unix process group, `taskkill /T` walks the tree from the leader,
+/// so once the leader has exited its orphaned workers are not reached; Python
+/// shuts its workers down itself on a normal exit.
+#[cfg(windows)]
+mod process_group {
+    use super::*;
 
-/// Deliver one signal to a process or, for a negative `target`, to the process
-/// group of that id.
-fn signal(target: i32, signal: i32) -> Result<()> {
-    let rc = unsafe { libc::kill(target, signal) };
-    if rc == 0 {
-        return Ok(());
+    /// `CREATE_NEW_PROCESS_GROUP` from `winbase.h`.
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    /// `CTRL_BREAK_EVENT` from `wincon.h`.
+    const CTRL_BREAK_EVENT: u32 = 1;
+    /// `taskkill` exit status when the target process does not exist.
+    const TASKKILL_NOT_FOUND: i32 = 128;
+
+    // Declared directly to avoid adding a `windows-sys` dependency for one call.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_group_id: u32) -> i32;
     }
 
-    let error = io::Error::last_os_error();
-    if matches!(error.raw_os_error(), Some(code) if code == libc::ESRCH) {
-        return Ok(());
+    /// Start the Python child in its own console process group so it can be
+    /// signalled and torn down as a unit. Like `setpgid` on Unix, this also
+    /// keeps a terminal Ctrl+C aimed at `vllm-rs` from hitting the engine
+    /// directly; `vllm-rs` shuts the engine down itself.
+    pub fn configure(command: &mut Command) {
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
-    Err(error).context("failed to signal managed engine")
+
+    /// Ask the managed Python process group to exit (Windows "SIGTERM").
+    pub fn terminate(pid: u32) -> Result<()> {
+        // SAFETY: plain Win32 call with integer arguments.
+        let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) };
+        if ok == 0 {
+            // Typically means vllm-rs has no console (e.g. launched detached).
+            // Not fatal: shutdown() falls through to kill() after its timeout.
+            tracing::warn!(
+                pid,
+                error = %std::io::Error::last_os_error(),
+                "failed to send CTRL_BREAK to managed engine; will force-kill after timeout"
+            );
+        }
+        Ok(())
+    }
+
+    /// Force-kill the managed Python process tree (Windows "SIGKILL").
+    pub fn kill(pid: u32) -> Result<()> {
+        let status = StdCommand::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("failed to run taskkill for managed engine")?;
+        // Already gone is success, matching ESRCH handling on Unix.
+        if status.success() || status.code() == Some(TASKKILL_NOT_FOUND) {
+            return Ok(());
+        }
+        anyhow::bail!("taskkill failed for managed engine pid {pid}: {status}")
+    }
 }
 
 /// Process group helper functions for managing the Python subprocess and its
 /// potential children in a platform-aware way.
+#[cfg(unix)]
 mod process_group {
     use super::*;
 
@@ -289,27 +341,51 @@ mod process_group {
         }
     }
 
+    /// Send SIGTERM to one process.
+    pub fn terminate(pid: u32) -> Result<()> {
+        signal(pid as i32, libc::SIGTERM)
+    }
+
     /// Send SIGKILL to the managed Python process group.
     pub fn kill(pid: u32) -> Result<()> {
         signal(-(pid as i32), libc::SIGKILL)
+    }
+
+    /// Deliver one signal to a process or, for a negative `target`, to the process
+    /// group of that id.
+    fn signal(target: i32, signal: i32) -> Result<()> {
+        let rc = unsafe { libc::kill(target, signal) };
+        if rc == 0 {
+            return Ok(());
+        }
+
+        let error = io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(code) if code == libc::ESRCH) {
+            return Ok(());
+        }
+        Err(error).context("failed to signal managed engine")
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::path::Path;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     use expect_test::expect;
 
-    use super::{
-        MIN_SHUTDOWN_TIMEOUT, ManagedEngineConfig, ManagedEngineHandle, allocate_handshake_port,
-        process_group, redacted_for_log,
-    };
+    #[cfg(unix)]
+    use super::{MIN_SHUTDOWN_TIMEOUT, ManagedEngineHandle, process_group};
+    use super::{ManagedEngineConfig, allocate_handshake_port, redacted_for_log};
 
+    #[cfg(unix)]
     struct KillGroupOnDrop(i32);
 
+    #[cfg(unix)]
     impl Drop for KillGroupOnDrop {
         fn drop(&mut self) {
             process_group::kill(self.0 as u32).unwrap();
@@ -425,6 +501,7 @@ mod tests {
         assert_ne!(port, 0);
     }
 
+    #[cfg(unix)]
     async fn wait_for_file(path: &Path) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !path.exists() {
@@ -437,6 +514,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     async fn spawn_script(dir: &Path, script: &str) -> ManagedEngineHandle {
         let path = dir.join("child.sh");
         fs::write(&path, script).unwrap();
@@ -445,6 +523,7 @@ mod tests {
         ManagedEngineHandle::spawn_command(command).await.unwrap()
     }
 
+    #[cfg(unix)]
     fn process_alive(pid: i32) -> bool {
         if unsafe { libc::kill(pid, 0) } != 0 {
             return false;
@@ -462,6 +541,7 @@ mod tests {
         !matches!(stat.rsplit(") ").next(), Some(rest) if rest.starts_with('Z'))
     }
 
+    #[cfg(unix)]
     async fn assert_process_exits(pid: i32) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while process_alive(pid) {
@@ -470,6 +550,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_signals_only_launcher_and_reaps_process_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -502,6 +583,7 @@ mod tests {
         assert_process_exits(grandchild_pid).await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn reaping_exited_leader_still_kills_the_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -525,6 +607,7 @@ mod tests {
         assert_process_exits(worker).await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn dropping_handle_kills_the_process_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -548,6 +631,7 @@ mod tests {
         assert_process_exits(worker).await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn wait_for_exit_reports_external_reaping_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -560,6 +644,7 @@ mod tests {
         assert!(error.to_string().contains("polling managed engine status"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_kills_group_when_launcher_ignores_sigterm() {
         let dir = tempfile::tempdir().unwrap();

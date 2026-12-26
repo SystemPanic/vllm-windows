@@ -482,14 +482,25 @@ function(generate_cuda_sources NAME SCRIPT)
     return()
   endif()
   set(_log "${CMAKE_CURRENT_BINARY_DIR}/${NAME}_generation.log")
-  list(APPEND gen_PYTHONPATH "$ENV{PYTHONPATH}")
-  list(JOIN gen_PYTHONPATH ":" _pythonpath)
-  execute_process(
-    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${_pythonpath}"
-      ${Python_EXECUTABLE} "${SCRIPT}" ${gen_ARGS}
-    RESULT_VARIABLE _result
-    OUTPUT_FILE "${_log}"
-    ERROR_FILE "${_log}")
+  if(WIN32 AND NOT gen_PYTHONPATH)
+    # Windows: PYTHONPATH uses ';' separators and `cmake -E env` mangles
+    # backslash paths, so run the generator directly from the source dir.
+    execute_process(
+      COMMAND ${Python_EXECUTABLE} "${SCRIPT}" ${gen_ARGS}
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      RESULT_VARIABLE _result
+      OUTPUT_FILE "${_log}"
+      ERROR_FILE "${_log}")
+  else()
+    list(APPEND gen_PYTHONPATH "$ENV{PYTHONPATH}")
+    list(JOIN gen_PYTHONPATH ":" _pythonpath)
+    execute_process(
+      COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${_pythonpath}"
+        ${Python_EXECUTABLE} "${SCRIPT}" ${gen_ARGS}
+      RESULT_VARIABLE _result
+      OUTPUT_FILE "${_log}"
+      ERROR_FILE "${_log}")
+  endif()
   if(NOT _result EQUAL 0)
     message(FATAL_ERROR "${NAME} generation failed (${_result}), see ${_log}")
   endif()

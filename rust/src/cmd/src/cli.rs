@@ -17,6 +17,7 @@ mod unsupported;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::num::NonZeroU32;
+#[cfg(not(windows))]
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -30,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::{DefaultOnNull, OneOrMany, serde_as};
 use thiserror_ext::AsReport as _;
+#[cfg(not(windows))]
 use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
 use vllm_chat::ModelRegistry;
@@ -1532,7 +1534,8 @@ pub struct FrontendArgs {
     #[arg(long)]
     pub dry_run: bool,
     /// Inherited listening socket file descriptor passed by the Python
-    /// supervisor.
+    /// supervisor. On Windows this is the inherited SOCKET handle value, which
+    /// always fits in 32 bits.
     #[arg(long, required_unless_present = "dry_run")]
     pub listen_fd: Option<i32>,
     /// Inherited gRPC listening socket file descriptor passed by the Python
@@ -1864,8 +1867,37 @@ fn effective_engine_reasoning_parser(
     registry.resolve_reasoning_parser(selection, model).map(str::to_owned)
 }
 
+/// Allocate a fresh handshake endpoint for a frontend that serves only its
+/// node's engines (hybrid or external DP LB).
+///
+/// On Windows the transport cannot use AF_UNIX sockets, so a loopback TCP
+/// port is reserved instead. The port must be concrete (not 0) because it is
+/// handed to the engine before the handshake takes place.
+#[cfg(windows)]
+pub fn frontend_ipc_handshake_address() -> String {
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .expect("failed to reserve a loopback port for the frontend handshake");
+    format!("tcp://127.0.0.1:{port}")
+}
+
+/// Allocate fresh local endpoints for one managed frontend instance.
+///
+/// On Windows the transport cannot adopt or reliably probe AF_UNIX sockets,
+/// so loopback TCP with kernel-assigned ports is used instead; the bound
+/// addresses are resolved and advertised to the engine during the handshake.
+#[cfg(windows)]
+fn frontend_ipc_addresses() -> (String, String) {
+    (
+        "tcp://127.0.0.1:0".to_string(),
+        "tcp://127.0.0.1:0".to_string(),
+    )
+}
+
 /// Allocate a fresh IPC handshake endpoint for a frontend that serves only its
 /// node's engines (hybrid or external DP LB).
+#[cfg(not(windows))]
 pub fn frontend_ipc_handshake_address() -> String {
     let preferred_base_path = std::env::var_os("VLLM_RPC_BASE_PATH")
         .map(PathBuf::from)
@@ -1875,6 +1907,7 @@ pub fn frontend_ipc_handshake_address() -> String {
 }
 
 /// Allocate fresh IPC endpoints for one managed frontend instance.
+#[cfg(not(windows))]
 fn frontend_ipc_addresses() -> (String, String) {
     let preferred_base_path = std::env::var_os("VLLM_RPC_BASE_PATH")
         .map(PathBuf::from)
