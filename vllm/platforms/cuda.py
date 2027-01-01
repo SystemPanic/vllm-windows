@@ -369,6 +369,11 @@ class CudaPlatformBase(Platform):
         parallel_config = vllm_config.parallel_config
         model_config = vllm_config.model_config
 
+        # Under WDDM, cuMemCreate fails large chunks with out-of-memory.
+        cache_config = vllm_config.cache_config
+        if os.name == "nt" and cache_config.enable_extensible_kv_cache is None:
+            cache_config.enable_extensible_kv_cache = False
+
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "vllm.v1.worker.gpu_worker.Worker"
 
